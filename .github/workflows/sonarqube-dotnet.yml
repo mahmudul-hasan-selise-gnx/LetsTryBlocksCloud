@@ -1,0 +1,291 @@
+name: Reusable - SonarQube .NET Analysis
+
+on:
+  workflow_call:
+    inputs:
+      # General Configuration
+      SOLUTION_NAME:
+        required: true
+        type: string
+        description: "The name of the .NET solution file (e.g., MySolution.sln)"
+      DOTNET_VERSION:
+        required: false
+        type: string
+        default: "8.0.x"
+        description: ".NET version to install"
+      JAVA_VERSION:
+        required: false
+        type: string
+        default: "17"
+        description: "Java version for SonarQube scanner"
+
+      # Tool Versions
+      DOTNET_COVERAGE_VERSION:
+        required: false
+        type: string
+        default: "17.13.1"
+        description: "dotnet-coverage tool version (17.13.1 works with .NET 6+, 17.10.3 for older versions)"
+      DOTNET_SONARSCANNER_VERSION:
+        required: false
+        type: string
+        default: "5.15.0"
+        description: "dotnet-sonarscanner tool version"
+
+      DOTNET_REPORTGENERATOR_VERSION:
+        required: false
+        type: string
+        default: "5.3.11"
+        description: "dotnet-reportgenerator-globaltool version"
+
+      # SonarQube Configuration
+      SONARQUBE_HOST:
+        required: true
+        type: string
+        description: "SonarQube host URL"
+      SONAR_PROJECT_KEY:
+        required: true
+        type: string
+        description: "SonarQube project key"
+      SONAR_ORGANIZATION:
+        required: true
+        type: string
+        description: "SonarQube organization key"
+
+      WORKING_DIRECTORY:
+        required: false
+        type: string
+        description: "The working directory where the solution and projects are located"
+        default: "./src"
+
+      HAS_SUBMODULES:
+        description: "Set to true if repository uses Git submodules"
+        required: false
+        type: boolean
+        default: false
+
+      SKIP_QUALITY_GATE:
+        required: false
+        type: boolean
+        description: "Skip the SonarQube Quality Gate check"
+        default: false
+
+      NUGET_SOURCES:
+        required: false
+        type: string
+        description: "NuGet sources (comma-separated)"
+        default: "https://api.nuget.org/v3/index.json,https://nuget.selise.biz/nuget"
+
+    secrets:
+      SONAR_TOKEN:
+        required: true
+        description: "A SonarQube token with analysis permissions"
+      SELISE_GITHUB_PAT:
+        required: false
+        description: "GitHub PAT for private repositories and submodules"
+
+jobs:
+  sonarqube-dotnet-analysis:
+    name: SonarQube .NET Analysis
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Required for accurate SonarQube analysis
+          submodules: ${{ inputs.HAS_SUBMODULES && 'recursive' || 'false' }}
+          token: ${{ secrets.SELISE_GITHUB_PAT || github.token }}
+
+      - name: Update submodules
+        if: inputs.HAS_SUBMODULES
+        run: |
+          git submodule update --init --recursive
+          echo "✅ Submodules updated" >> $GITHUB_STEP_SUMMARY
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: ${{ inputs.JAVA_VERSION }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ inputs.DOTNET_VERSION }}
+
+      - name: Cache SonarQube packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.sonar/cache
+          key: ${{ runner.os }}-sonar
+          restore-keys: |
+            ${{ runner.os }}-sonar
+
+      - name: Cache SonarQube scanner
+        id: cache-sonar-scanner
+        uses: actions/cache@v4
+        with:
+          path: ~/.dotnet/tools
+          key: ${{ runner.os }}-sonar-scanner
+          restore-keys: |
+            ${{ runner.os }}-sonar-scanner
+
+      - name: Install SonarQube scanner and dotnet-coverage
+        run: |
+          dotnet tool install --global dotnet-sonarscanner --version ${{ inputs.DOTNET_SONARSCANNER_VERSION }}
+          dotnet tool install --global dotnet-coverage --version ${{ inputs.DOTNET_COVERAGE_VERSION }}
+
+      - name: SonarQube Analysis
+        working-directory: ${{ inputs.WORKING_DIRECTORY }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # GITHUB_TOKEN is required for pull request decoration
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        shell: bash
+        run: |
+          dotnet-sonarscanner begin \
+              /k:"${{ inputs.SONAR_PROJECT_KEY }}" \
+              /o:"${{ inputs.SONAR_ORGANIZATION }}" \
+              /d:sonar.login="${{ secrets.SONAR_TOKEN }}" \
+              /d:sonar.host.url="${{ inputs.SONARQUBE_HOST }}" \
+              /d:sonar.cs.vscoveragexml.reportsPaths=coverage.xml \
+              /d:sonar.sources.exclusions="**/obj/**,**/bin/**,**/Migrations/**"
+
+          # Restore with custom NuGet sources (comma-separated)
+          IFS=',' read -ra SOURCES <<< "${{ inputs.NUGET_SOURCES }}"
+          SOURCE_ARGS=""
+          for source in "${SOURCES[@]}"; do
+              SOURCE_ARGS="$SOURCE_ARGS -s $source"
+          done
+
+          dotnet restore "${{ inputs.SOLUTION_NAME }}" $SOURCE_ARGS
+
+          dotnet build "${{ inputs.SOLUTION_NAME }}" --no-restore --no-incremental --configuration Release
+
+          # Generate Visual Studio XML coverage for SonarQube
+          dotnet-coverage collect "dotnet test ${{ inputs.SOLUTION_NAME }} --no-build --configuration Release" -f xml -o "coverage.xml"
+
+          dotnet-sonarscanner end /d:sonar.login="${{ secrets.SONAR_TOKEN }}"
+
+      - name: Upload SonarQube report
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonar-report
+          path: ${{ inputs.WORKING_DIRECTORY }}/.sonarqube/out/.sonar/report-task.txt
+
+      - name: Convert Coverage to Cobertura
+        if: always()
+        working-directory: ${{ inputs.WORKING_DIRECTORY }}
+        shell: bash
+        run: |
+          # Install ReportGenerator (version 4.x for .NET 6+ compatibility)
+          dotnet tool install --global dotnet-reportgenerator-globaltool --version ${{ inputs.DOTNET_REPORTGENERATOR_VERSION }} || true
+
+          # Convert Visual Studio XML to Cobertura
+          reportgenerator \
+            -reports:coverage.xml \
+            -targetdir:coveragereport \
+            -reporttypes:"Cobertura"
+
+          # Copy the Cobertura file to the expected location
+          cp coveragereport/Cobertura.xml coverage.cobertura.xml
+
+          echo "✅ Coverage converted successfully"
+          ls -lh coverage.cobertura.xml
+
+      - name: Code Coverage Report
+        if: always()
+        uses: irongut/CodeCoverageSummary@v1.3.0
+        with:
+          filename: ${{ inputs.WORKING_DIRECTORY }}/coverage.cobertura.xml
+          badge: true
+          fail_below_min: false
+          format: markdown
+          hide_branch_rate: false
+          hide_complexity: true
+          indicators: true
+          output: both
+          thresholds: "20 80"
+      - name: Generate Workflow Summary
+        if: always()
+        shell: bash
+        run: |
+          echo "## 📊 SonarQube Analysis Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Configuration" >> $GITHUB_STEP_SUMMARY
+          echo "- **Project**: \`${{ inputs.SONAR_PROJECT_KEY }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Organization**: \`${{ inputs.SONAR_ORGANIZATION }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Solution**: \`${{ inputs.SOLUTION_NAME }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **.NET Version**: \`${{ inputs.DOTNET_VERSION }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Results" >> $GITHUB_STEP_SUMMARY
+          echo "- **SonarQube Host**: [${{ inputs.SONARQUBE_HOST }}](${{ inputs.SONARQUBE_HOST }})" >> $GITHUB_STEP_SUMMARY
+          echo "- **Dashboard**: [${{ inputs.SONARQUBE_HOST }}/dashboard?id=${{ inputs.SONAR_PROJECT_KEY }}](${{ inputs.SONARQUBE_HOST }}/dashboard?id=${{ inputs.SONAR_PROJECT_KEY }})" >> $GITHUB_STEP_SUMMARY
+          echo "- **Quality Gate**: ${{ inputs.SKIP_QUALITY_GATE && '⏭️ Skipped' || '✅ Will be checked' }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          echo "## 📊 Code Coverage Report" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ -f "code-coverage-results.md" ]; then
+            
+            cat code-coverage-results.md >> $GITHUB_STEP_SUMMARY
+          else
+            echo "current directory"
+            ls
+            echo "one directory up"
+            ls ..
+            echo "⚠️ Coverage report not generated" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Add Coverage PR Comment
+        if: github.event_name == 'pull_request' && always()
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          recreate: true
+          path: code-coverage-results.md
+
+  sonarqube-quality-gate:
+    name: SonarQube Quality Gate Check
+    runs-on: ubuntu-latest
+    needs: sonarqube-dotnet-analysis
+    if: ${{ !inputs.SKIP_QUALITY_GATE }}
+    permissions:
+      contents: read
+    steps:
+      - name: Download SonarQube report
+        uses: actions/download-artifact@v4
+        with:
+          name: sonar-report
+          path: ./sonar-report/
+
+      - name: SonarQube Quality Gate Check
+        id: quality-gate
+        uses: sonarsource/sonarqube-quality-gate-action@master
+        timeout-minutes: 5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ inputs.SONARQUBE_HOST }}
+        with:
+          scanMetadataReportFile: ./sonar-report/report-task.txt
+
+      - name: Quality Gate Summary
+        if: always()
+        shell: bash
+        run: |
+          echo "## 🎯 Quality Gate Result" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ "${{ steps.quality-gate.outcome }}" == "success" ]; then
+            echo "### ✅ Quality Gate Passed" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "All quality criteria met! Your code meets the required standards." >> $GITHUB_STEP_SUMMARY
+          else
+            echo "### ❌ Quality Gate Failed" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "Quality gate conditions not met. Please review the issues in SonarQube." >> $GITHUB_STEP_SUMMARY
+          fi
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**View Details**: [${{ inputs.SONARQUBE_HOST }}/dashboard?id=${{ inputs.SONAR_PROJECT_KEY }}](${{ inputs.SONARQUBE_HOST }}/dashboard?id=${{ inputs.SONAR_PROJECT_KEY }})" >> $GITHUB_STEP_SUMMARY
